@@ -23,7 +23,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Đánh giá mô hình BaMiBERT & Phân tích lỗi")
     parser.add_argument("--data_path", type=str, default="data/challenge/challenge.csv", help="Đường dẫn file cần đánh giá")
     parser.add_argument("--checkpoint", type=str, default="checkpoints/best_model.pt", help="Đường dẫn trọng số checkpoint tốt nhất")
-    parser.add_argument("--model_name", type=str, default="vinai/phobert-base-v2", help="Tên backbone pre-trained HuggingFace")
+    parser.add_argument("--model_name", type=str, default="Qualcomm-AI-Research/BamiBERT", help="Tên backbone pre-trained HuggingFace")
     parser.add_argument("--batch_size", type=int, default=32, help="Kích thước batch")
     parser.add_argument("--max_length", type=int, default=256, help="Chiều dài tối đa câu")
     parser.add_argument("--output_file", type=str, default="evaluation_results.csv", help="File CSV lưu kết quả dự đoán chi tiết")
@@ -43,7 +43,7 @@ def evaluate_and_analyze(args):
     print(f"Tổng số mẫu: {len(df)}")
 
     # 2. Tokenizer & DataLoader
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=False)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     dataset = MultiTaskDataset(df=df, tokenizer=tokenizer, max_length=args.max_length)
     collator = DynamicPaddingCollator(tokenizer=tokenizer)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collator)

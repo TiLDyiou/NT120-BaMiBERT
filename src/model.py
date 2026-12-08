@@ -95,7 +95,7 @@ class BaMiBERT(nn.Module):
 
     def __init__(
         self,
-        model_name: str = "vinai/phobert-base-v2",
+        model_name: str = "Qualcomm-AI-Research/BamiBERT",
         num_sentiment_classes: int = 3,
         num_toxicity_classes: int = 4,
         num_fusion_layers: int = 4,

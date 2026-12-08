@@ -26,7 +26,7 @@ def parse_args():
     parser.add_argument("--dedup", action="store_true", default=True, help="Khử trùng lặp bình luận trước khi huấn luyện")
 
     # Mô hình
-    parser.add_argument("--model_name", type=str, default="vinai/phobert-base-v2", help="Tên backbone pre-trained HuggingFace")
+    parser.add_argument("--model_name", type=str, default="Qualcomm-AI-Research/BamiBERT", help="Tên backbone pre-trained HuggingFace")
     parser.add_argument("--num_fusion_layers", type=int, default=4, help="Số tầng cuối lấy đặc trưng (Feature Fusion)")
     parser.add_argument("--num_dropout_samples", type=int, default=5, help="Số luồng Multi-Sample Dropout")
     parser.add_argument("--dropout_rate", type=float, default=0.2, help="Tỷ lệ dropout")
@@ -80,7 +80,7 @@ def main():
 
     # 3. Khởi tạo Tokenizer & DataLoader với Dynamic Padding
     print("\n[2/5] Khởi tạo Tokenizer & Dynamic Padding Collator...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=False)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
 
     train_dataset = MultiTaskDataset(
         df=train_df,
