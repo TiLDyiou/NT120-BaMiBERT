@@ -1,7 +1,12 @@
 import argparse
+import gc
+import json
 import os
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+import numpy as np
 import torch
 import pandas as pd
+from sklearn.model_selection import StratifiedKFold
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, set_seed
 
@@ -9,11 +14,15 @@ from src.dataset import (
     MultiTaskDataset,
     DynamicPaddingCollator,
     deduplicate_dataframe,
-    TOXICITY_TO_ID,
 )
 from src.losses import JointMultiTaskLoss
+from src.metrics import print_evaluation_summary
 from src.model import BaMiBERT
-from src.trainer import build_optimizer_and_scheduler, Trainer
+from src.trainer import (
+    build_optimizer_and_scheduler,
+    create_joint_stratified_groups,
+    Trainer,
+)
 
 
 def parse_args():
@@ -33,6 +42,8 @@ def parse_args():
     parser.add_argument("--max_length", type=int, default=256, help="Chiều dài tối đa của câu sau khi tokenize")
 
     # Huấn luyện
+    parser.add_argument("--n_folds", type=int, default=5, help="Số fold K-Fold Cross-Validation (đặt 1 để chạy Single Holdout)")
+    parser.add_argument("--no_resume", action="store_true", help="Bỏ qua checkpoint cũ và huấn luyện lại từ đầu")
     parser.add_argument("--batch_size", type=int, default=32, help="Kích thước lô (batch size)")
     parser.add_argument("--epochs", type=int, default=6, help="Số epoch tối đa")
     parser.add_argument("--lr_backbone", type=float, default=2e-5, help="Learning rate cho Transformer Encoder")
@@ -51,69 +62,47 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    set_seed(args.seed)
+def train_split(
+    args,
+    train_df: pd.DataFrame,
+    valid_df: pd.DataFrame,
+    tokenizer,
+    collator,
+    device: torch.device,
+    output_dir: str,
+    fold_seed: int,
+):
+    resume = not args.no_resume
+    done_path = os.path.join(output_dir, "fold_done.json")
+    best_model_path = os.path.join(output_dir, "best_model.pt")
+    best_metrics_path = os.path.join(output_dir, "best_metrics.json")
 
-    # Kiểm tra thiết bị tính toán
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== KHỞI CHẠY HUẤN LUYỆN BAMIBERT ===")
-    print(f"Thiết bị: {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
-    print(f"Backbone: {args.model_name}")
+    if resume and os.path.exists(done_path) and os.path.exists(best_model_path):
+        print(f"[Resume] Đã hoàn tất tại {output_dir} → bỏ qua không cần nạp lại model.")
+        with open(best_metrics_path, "r", encoding="utf-8") as f:
+            return json.load(f)
 
-    # 1. Đọc dữ liệu
-    print("\n[1/5] Đang đọc dữ liệu...")
-    train_df = pd.read_csv(args.train_path)
-    valid_df = pd.read_csv(args.valid_path)
-    print(f"Train samples: {len(train_df)}, Valid samples: {len(valid_df)}")
+    set_seed(fold_seed)
 
-    # Khử trùng lặp (Pre-split Deduplication)
-    if args.dedup:
-        print("Áp dụng khử trùng lặp (Pre-split Deduplication)...")
-        train_df = deduplicate_dataframe(train_df, text_col="Comment")
-
-    # 2. Tính toán phân phối lớp cho Logit-Adjustment (Toxicity)
     tox_counts = train_df["Toxicity"].astype(int).value_counts().to_dict()
-    num_tox_classes = 4
-    tox_freqs = [tox_counts.get(i, 1) for i in range(num_tox_classes)]
-    print(f"Tần suất các lớp Toxicity (0->3): {tox_freqs}")
+    tox_freqs = [tox_counts.get(i, 1) for i in range(4)]
+    print(f"Train: {len(train_df)}, Valid: {len(valid_df)} | Tần suất Toxicity (0->3): {tox_freqs}")
 
-    # 3. Khởi tạo Tokenizer & DataLoader với Dynamic Padding
-    print("\n[2/5] Khởi tạo Tokenizer & Dynamic Padding Collator...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+    train_dataset = MultiTaskDataset(df=train_df, tokenizer=tokenizer, max_length=args.max_length)
+    valid_dataset = MultiTaskDataset(df=valid_df, tokenizer=tokenizer, max_length=args.max_length)
 
-    train_dataset = MultiTaskDataset(
-        df=train_df,
-        tokenizer=tokenizer,
-        max_length=args.max_length,
-    )
-    valid_dataset = MultiTaskDataset(
-        df=valid_df,
-        tokenizer=tokenizer,
-        max_length=args.max_length,
-    )
-
-    collator = DynamicPaddingCollator(tokenizer=tokenizer)
-
-    train_loader = DataLoader(
-        train_dataset,
+    num_workers = 2 if device.type == "cuda" else 0
+    loader_kwargs = dict(
         batch_size=args.batch_size,
-        shuffle=True,
         collate_fn=collator,
-        num_workers=0,
+        num_workers=num_workers,
         pin_memory=(device.type == "cuda"),
-    )
-    valid_loader = DataLoader(
-        valid_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=collator,
-        num_workers=0,
-        pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
     )
 
-    # 4. Xây dựng Kiến trúc BaMiBERT & Hàm Loss
-    print("\n[3/5] Khởi tạo kiến trúc BaMiBERT & Loss functions...")
+    train_loader = DataLoader(train_dataset, shuffle=True, **loader_kwargs)
+    valid_loader = DataLoader(valid_dataset, shuffle=False, **loader_kwargs)
+
     model = BaMiBERT(
         model_name=args.model_name,
         num_sentiment_classes=3,
@@ -132,8 +121,6 @@ def main():
         weight_toxicity=args.weight_tox,
     )
 
-    # 5. Khởi tạo Optimizer & Scheduler (Differential Learning Rate)
-    print("\n[4/5] Thiết lập Differential Learning Rate & Cosine Warmup...")
     total_training_steps = len(train_loader) * args.epochs
     optimizer, scheduler = build_optimizer_and_scheduler(
         model=model,
@@ -144,21 +131,112 @@ def main():
         warmup_ratio=args.warmup_ratio,
     )
 
-    # 6. Bắt đầu quá trình Huấn luyện
-    print("\n[5/5] Bắt đầu quá trình huấn luyện & kiểm định...")
     trainer = Trainer(
         model=model,
         criterion=criterion,
         optimizer=optimizer,
         scheduler=scheduler,
         device=device,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         max_grad_norm=1.0,
         use_amp=True,
         patience=args.patience,
     )
 
-    trainer.fit(train_loader, valid_loader, epochs=args.epochs)
+    metrics = trainer.fit(train_loader, valid_loader, epochs=args.epochs, resume=resume)
+
+    del model, optimizer, scheduler, trainer, train_loader, valid_loader
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return metrics
+
+
+def aggregate_kfold_metrics(fold_metrics: list) -> dict:
+    summary = {}
+    for k, v in fold_metrics[0].items():
+        if isinstance(v, (int, float)):
+            summary[k] = float(np.mean([m[k] for m in fold_metrics]))
+        elif isinstance(v, list):
+            summary[k] = np.sum([np.array(m[k]) for m in fold_metrics], axis=0).tolist()
+    summary["n_folds"] = len(fold_metrics)
+    summary["per_fold_composite_scores"] = [m["composite_score"] for m in fold_metrics]
+    return summary
+
+
+def main():
+    args = parse_args()
+    set_seed(args.seed)
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("=== KHỞI CHẠY HUẤN LUYỆN BAMIBERT ===")
+    print(f"Thiết bị: {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
+    print(f"Backbone: {args.model_name}")
+    print(f"Chế độ:   {'K-Fold (' + str(args.n_folds) + ' folds)' if args.n_folds > 1 else 'Single Holdout'}")
+    print(f"Output:   {args.output_dir} (Auto-Resume: {not args.no_resume})")
+
+    print("\n[1/3] Đang đọc dữ liệu...")
+    train_df = pd.read_csv(args.train_path)
+    valid_df = pd.read_csv(args.valid_path)
+    print(f"Train samples: {len(train_df)}, Valid samples: {len(valid_df)}")
+
+    print("\n[2/3] Khởi tạo Tokenizer & Dynamic Padding Collator...")
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+    collator = DynamicPaddingCollator(tokenizer=tokenizer)
+
+    print("\n[3/3] Bắt đầu quá trình huấn luyện & kiểm định...")
+    if args.n_folds <= 1:
+        if args.dedup:
+            train_df = deduplicate_dataframe(train_df, text_col="Comment")
+        train_split(
+            args=args,
+            train_df=train_df,
+            valid_df=valid_df,
+            tokenizer=tokenizer,
+            collator=collator,
+            device=device,
+            output_dir=args.output_dir,
+            fold_seed=args.seed,
+        )
+        return
+
+    # K-Fold Cross-Validation trên toàn bộ (Train + Valid), giữ nguyên tập Challenge hoàn toàn độc lập
+    full_df = pd.concat([train_df, valid_df], ignore_index=True)
+    if args.dedup:
+        print("Áp dụng khử trùng lặp trước khi chia K-Fold (Pre-split Deduplication)...")
+        full_df = deduplicate_dataframe(full_df, text_col="Comment")
+
+    strat_labels = create_joint_stratified_groups(full_df, min_count=args.n_folds)
+    skf = StratifiedKFold(n_splits=args.n_folds, shuffle=True, random_state=args.seed)
+
+    fold_metrics = []
+    for fold_idx, (train_idx, val_idx) in enumerate(skf.split(full_df, strat_labels), start=1):
+        print("\n" + "#" * 65)
+        print(f" FOLD {fold_idx}/{args.n_folds} ")
+        print("#" * 65)
+        fold_dir = os.path.join(args.output_dir, f"fold_{fold_idx}")
+        fold_train_df = full_df.iloc[train_idx].reset_index(drop=True)
+        fold_val_df = full_df.iloc[val_idx].reset_index(drop=True)
+
+        metrics = train_split(
+            args=args,
+            train_df=fold_train_df,
+            valid_df=fold_val_df,
+            tokenizer=tokenizer,
+            collator=collator,
+            device=device,
+            output_dir=fold_dir,
+            fold_seed=args.seed + fold_idx - 1,
+        )
+        fold_metrics.append(metrics)
+
+    summary = aggregate_kfold_metrics(fold_metrics)
+    print("\n" + "#" * 65)
+    print_evaluation_summary(summary, title=f"K-FOLD ({args.n_folds} FOLDS) MEAN VALIDATION METRICS")
+    print(f"Per-fold Composite F1: {[round(s, 4) for s in summary['per_fold_composite_scores']]}")
+    Trainer._atomic_save_json(summary, os.path.join(args.output_dir, "best_metrics.json"))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 import argparse
+import glob
 import os
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import json
 import numpy as np
 import pandas as pd
@@ -22,7 +24,7 @@ from src.metrics import compute_metrics, print_evaluation_summary
 def parse_args():
     parser = argparse.ArgumentParser(description="Đánh giá mô hình BaMiBERT & Phân tích lỗi")
     parser.add_argument("--data_path", type=str, default="data/challenge/challenge.csv", help="Đường dẫn file cần đánh giá")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/best_model.pt", help="Đường dẫn trọng số checkpoint tốt nhất")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints", help="File .pt hoặc thư mục chứa các fold_*/best_model.pt (Ensemble)")
     parser.add_argument("--model_name", type=str, default="Qualcomm-AI-Research/BamiBERT", help="Tên backbone pre-trained HuggingFace")
     parser.add_argument("--batch_size", type=int, default=32, help="Kích thước batch")
     parser.add_argument("--max_length", type=int, default=256, help="Chiều dài tối đa câu")
@@ -30,13 +32,40 @@ def parse_args():
     return parser.parse_args()
 
 
+def resolve_checkpoints(checkpoint_path: str):
+    if os.path.isdir(checkpoint_path):
+        fold_ckpts = sorted(glob.glob(os.path.join(checkpoint_path, "fold_*", "best_model.pt")))
+        if fold_ckpts:
+            return fold_ckpts
+        single = os.path.join(checkpoint_path, "best_model.pt")
+        if os.path.isfile(single):
+            return [single]
+    elif os.path.isfile(checkpoint_path):
+        return [checkpoint_path]
+    raise FileNotFoundError(f"Không tìm thấy checkpoint hợp lệ tại: {checkpoint_path}")
+
+
+@torch.no_grad()
+def predict_probs(model, loader, device):
+    sent_probs_list, tox_probs_list = [], []
+    for batch in loader:
+        input_ids = batch["input_ids"].to(device)
+        attention_mask = batch["attention_mask"].to(device)
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+            outputs = model(input_ids, attention_mask)
+        sent_probs_list.append(torch.softmax(outputs["sentiment_logits"].float(), dim=-1).cpu().numpy())
+        tox_probs_list.append(torch.softmax(outputs["toxicity_logits"].float(), dim=-1).cpu().numpy())
+    return np.vstack(sent_probs_list), np.vstack(tox_probs_list)
+
+
 @torch.no_grad()
 def evaluate_and_analyze(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== ĐÁNH GIÁ MÔ HÌNH BAMIBERT ===")
+    ckpt_paths = resolve_checkpoints(args.checkpoint)
+    print("=== ĐÁNH GIÁ MÔ HÌNH BAMIBERT ===")
     print(f"Thiết bị: {device}")
     print(f"Dữ liệu đánh giá: {args.data_path}")
-    print(f"Checkpoint: {args.checkpoint}")
+    print(f"Chế độ suy luận: {'K-Fold Ensemble (' + str(len(ckpt_paths)) + ' models)' if len(ckpt_paths) > 1 else 'Single Model'}")
 
     # 1. Đọc dữ liệu
     df = pd.read_csv(args.data_path)
@@ -46,46 +75,33 @@ def evaluate_and_analyze(args):
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     dataset = MultiTaskDataset(df=df, tokenizer=tokenizer, max_length=args.max_length)
     collator = DynamicPaddingCollator(tokenizer=tokenizer)
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collator)
+    num_workers = 2 if device.type == "cuda" else 0
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        collate_fn=collator,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
 
-    # 3. Khởi tạo Model & Nạp weights
-    model = BaMiBERT(model_name=args.model_name, pretrained=False)
-    if os.path.exists(args.checkpoint):
-        print(f"Đang nạp trọng số từ {args.checkpoint}...")
-        state_dict = torch.load(args.checkpoint, map_location=device)
-        model.load_state_dict(state_dict)
-    else:
-        print(f"CẢNH BÁO: Không tìm thấy checkpoint tại {args.checkpoint}, sử dụng weights ngẫu nhiên.")
-
-    model.to(device)
+    # 3 & 4. Suy luận & Trung bình cộng phân phối xác suất (Ensemble)
+    model = BaMiBERT(model_name=args.model_name, pretrained=False).to(device)
     model.eval()
 
-    # 4. Suy luận
-    sent_preds, tox_preds = [], []
-    sent_probs_list, tox_probs_list = [], []
+    sent_probs_sum, tox_probs_sum = None, None
+    for idx, ckpt_path in enumerate(ckpt_paths, start=1):
+        print(f"  [{idx}/{len(ckpt_paths)}] Nạp trọng số từ {ckpt_path}...")
+        state_dict = torch.load(ckpt_path, map_location=device, weights_only=True)
+        model.load_state_dict(state_dict)
+        s_prob, t_prob = predict_probs(model, loader, device)
+        sent_probs_sum = s_prob if sent_probs_sum is None else sent_probs_sum + s_prob
+        tox_probs_sum = t_prob if tox_probs_sum is None else tox_probs_sum + t_prob
 
-    for batch in loader:
-        input_ids = batch["input_ids"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-
-        outputs = model(input_ids, attention_mask)
-        sent_logits = outputs["sentiment_logits"]
-        tox_logits = outputs["toxicity_logits"]
-
-        s_prob = torch.softmax(sent_logits, dim=-1).cpu().numpy()
-        t_prob = torch.softmax(tox_logits, dim=-1).cpu().numpy()
-
-        s_pred = np.argmax(s_prob, axis=-1)
-        t_pred = np.argmax(t_prob, axis=-1)
-
-        sent_preds.extend(s_pred)
-        tox_preds.extend(t_pred)
-        sent_probs_list.append(s_prob)
-        tox_probs_list.append(t_prob)
-
-    sent_preds = np.array(sent_preds)
-    tox_preds = np.array(tox_preds)
-    tox_probs = np.vstack(tox_probs_list)
+    sent_probs = sent_probs_sum / len(ckpt_paths)
+    tox_probs = tox_probs_sum / len(ckpt_paths)
+    sent_preds = np.argmax(sent_probs, axis=-1)
+    tox_preds = np.argmax(tox_probs, axis=-1)
 
     # 5. Lưu kết quả chi tiết
     df["Pred_Sentiment_Raw"] = sent_preds
@@ -95,6 +111,9 @@ def evaluate_and_analyze(args):
     for c in range(4):
         df[f"Prob_Toxicity_{c}"] = tox_probs[:, c]
 
+    out_dir = os.path.dirname(args.output_file)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     df.to_csv(args.output_file, index=False, encoding="utf-8-sig")
     print(f"\nĐã xuất kết quả dự đoán chi tiết tại: {args.output_file}")
 

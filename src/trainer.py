@@ -130,7 +130,7 @@ class Trainer:
         self.use_amp = use_amp and device.type == "cuda"
         self.patience = patience
 
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
+        self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.use_amp)
         os.makedirs(output_dir, exist_ok=True)
 
         self.best_composite_score = -1.0
@@ -148,9 +148,9 @@ class Trainer:
             sent_targets = batch["sentiment_labels"].to(self.device)
             tox_targets = batch["toxicity_labels"].to(self.device)
 
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
 
-            with torch.cuda.amp.autocast(enabled=self.use_amp):
+            with torch.amp.autocast(self.device.type, enabled=self.use_amp):
                 outputs = self.model(input_ids, attention_mask)
                 loss, loss_sent, loss_tox = self.criterion(
                     outputs["sentiment_logits"],
@@ -162,9 +162,11 @@ class Trainer:
             self.scaler.scale(loss).backward()
             self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+            scale_before = self.scaler.get_scale()
             self.scaler.step(self.optimizer)
             self.scaler.update()
-            self.scheduler.step()
+            if self.scaler.get_scale() >= scale_before:
+                self.scheduler.step()
 
             total_loss += loss.item()
             pbar.set_postfix({
@@ -186,7 +188,7 @@ class Trainer:
             input_ids = batch["input_ids"].to(self.device)
             attention_mask = batch["attention_mask"].to(self.device)
 
-            with torch.cuda.amp.autocast(enabled=self.use_amp):
+            with torch.amp.autocast(self.device.type, enabled=self.use_amp):
                 outputs = self.model(input_ids, attention_mask)
 
             sent_logits = outputs["sentiment_logits"]
@@ -218,10 +220,63 @@ class Trainer:
         )
         return metrics
 
-    def fit(self, train_loader: DataLoader, val_loader: DataLoader, epochs: int):
-        print(f"Starting training for {epochs} epochs on device: {self.device} (AMP: {self.use_amp})")
+    @staticmethod
+    def _atomic_save_torch(obj: Any, path: str):
+        tmp_path = f"{path}.tmp"
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, path)
 
-        for epoch in range(1, epochs + 1):
+    @staticmethod
+    def _atomic_save_json(data: Dict[str, Any], path: str):
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+
+    def fit(
+        self,
+        train_loader: DataLoader,
+        val_loader: DataLoader,
+        epochs: int,
+        resume: bool = True,
+    ) -> Dict[str, Any]:
+        best_model_path = os.path.join(self.output_dir, "best_model.pt")
+        best_metrics_path = os.path.join(self.output_dir, "best_metrics.json")
+        last_ckpt_path = os.path.join(self.output_dir, "last_checkpoint.pt")
+        done_path = os.path.join(self.output_dir, "fold_done.json")
+
+        if resume and os.path.exists(done_path) and os.path.exists(best_model_path):
+            print(f"[Resume] Đã hoàn tất trước đó tại {self.output_dir} → bỏ qua.")
+            if os.path.exists(best_metrics_path):
+                with open(best_metrics_path, "r", encoding="utf-8") as f:
+                    self.best_metrics = json.load(f)
+                self.best_composite_score = self.best_metrics.get("composite_score", -1.0)
+            return self.best_metrics
+
+        start_epoch = 1
+        if resume and os.path.exists(last_ckpt_path):
+            print(f"[Resume] Tìm thấy checkpoint dở dang tại {last_ckpt_path}, đang khôi phục...")
+            ckpt = torch.load(last_ckpt_path, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(ckpt["model_state_dict"])
+            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            self.scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            if self.use_amp and ckpt.get("scaler_state_dict") is not None:
+                self.scaler.load_state_dict(ckpt["scaler_state_dict"])
+            self.best_composite_score = ckpt["best_composite_score"]
+            self.best_metrics = ckpt["best_metrics"]
+            self.no_improve_epochs = ckpt["no_improve_epochs"]
+            start_epoch = ckpt["epoch"] + 1
+            print(
+                f"[Resume] Tiếp tục từ Epoch {start_epoch:02d}/{epochs:02d} "
+                f"(Best Composite F1 hiện tại: {self.best_composite_score:.4f})"
+            )
+
+        print(
+            f"Starting training (Epoch {start_epoch} -> {epochs}) "
+            f"on device: {self.device} (AMP: {self.use_amp})"
+        )
+
+        for epoch in range(start_epoch, epochs + 1):
             train_loss = self.train_epoch(train_loader, epoch)
             val_metrics = self.evaluate(val_loader)
 
@@ -237,20 +292,40 @@ class Trainer:
                 self.best_composite_score = composite_score
                 self.best_metrics = val_metrics
                 self.no_improve_epochs = 0
-                best_model_path = os.path.join(self.output_dir, "best_model.pt")
-                torch.save(self.model.state_dict(), best_model_path)
+                self._atomic_save_torch(self.model.state_dict(), best_model_path)
+                self._atomic_save_json(self.best_metrics, best_metrics_path)
                 print(f"  ★ Đạt kỷ lục mới! Đã lưu checkpoint tại {best_model_path}")
             else:
                 self.no_improve_epochs += 1
                 print(f"  Chưa cải thiện ({self.no_improve_epochs}/{self.patience})")
-                if self.no_improve_epochs >= self.patience:
-                    print(f"  [Early Stopping] Dừng sớm sau {epoch} epochs để chống overfitting.")
-                    break
+
+            early_stopped = self.no_improve_epochs >= self.patience
+            if not early_stopped and epoch < epochs:
+                self._atomic_save_torch(
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": self.model.state_dict(),
+                        "optimizer_state_dict": self.optimizer.state_dict(),
+                        "scheduler_state_dict": self.scheduler.state_dict(),
+                        "scaler_state_dict": self.scaler.state_dict() if self.use_amp else None,
+                        "best_composite_score": self.best_composite_score,
+                        "best_metrics": self.best_metrics,
+                        "no_improve_epochs": self.no_improve_epochs,
+                    },
+                    last_ckpt_path,
+                )
+                print(f"  [Auto-Save] Đã lưu tiến trình hết Epoch {epoch:02d} tại {last_ckpt_path}")
+
+            if early_stopped:
+                print(f"  [Early Stopping] Dừng sớm sau {epoch} epochs để chống overfitting.")
+                break
 
         print("\n" + "=" * 65)
         print("Huấn luyện hoàn tất! Kết quả tốt nhất trên Validation:")
         print_evaluation_summary(self.best_metrics, title="BEST VALIDATION METRICS")
 
-        # Lưu best metrics ra file JSON
-        with open(os.path.join(self.output_dir, "best_metrics.json"), "w", encoding="utf-8") as f:
-            json.dump(self.best_metrics, f, indent=2, ensure_ascii=False)
+        self._atomic_save_json(self.best_metrics, best_metrics_path)
+        self._atomic_save_json({"done": True, "best_composite_score": self.best_composite_score}, done_path)
+        if os.path.exists(last_ckpt_path):
+            os.remove(last_ckpt_path)
+        return self.best_metrics

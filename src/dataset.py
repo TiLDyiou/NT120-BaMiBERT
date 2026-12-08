@@ -103,6 +103,7 @@ class MultiTaskDataset(Dataset):
         is_test: bool = False,
     ):
         self.texts = df[text_col].astype(str).tolist()
+        self.cleaned_texts = [clean_text_minimalist(t) for t in self.texts]
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.is_test = is_test
@@ -127,7 +128,7 @@ class MultiTaskDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         raw_text = self.texts[idx]
-        cleaned_text = clean_text_minimalist(raw_text)
+        cleaned_text = self.cleaned_texts[idx]
 
         # Tokenize không đệm tĩnh (truncation theo max_length)
         encoding = self.tokenizer(
