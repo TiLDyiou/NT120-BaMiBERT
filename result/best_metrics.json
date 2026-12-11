@@ -1,0 +1,67 @@
+{
+  "sentiment_macro_f1": 0.729318049981486,
+  "sentiment_f1_Negative (-1)": 0.611937774463859,
+  "sentiment_f1_Neutral (0)": 0.7956730365298353,
+  "sentiment_f1_Positive (1)": 0.7803433389507635,
+  "toxicity_macro_f1": 0.6002207439667085,
+  "toxicity_f1_Clean (0)": 0.9466025729233298,
+  "toxicity_f1_Toxic (1)": 0.5799077524950584,
+  "toxicity_f1_Very Toxic (2)": 0.6818864940884865,
+  "toxicity_f1_Extremely Toxic (3)": 0.19248615635995925,
+  "composite_score": 0.6647693969740972,
+  "toxicity_pr_auc_Clean (0)": 0.9881896297079757,
+  "toxicity_pr_auc_Toxic (1)": 0.6517578852798467,
+  "toxicity_pr_auc_Very Toxic (2)": 0.7640113066487279,
+  "toxicity_pr_auc_Extremely Toxic (3)": 0.3234606830956072,
+  "sentiment_confusion_matrix": [
+    [
+      4369,
+      2214,
+      1069
+    ],
+    [
+      1636,
+      14430,
+      2057
+    ],
+    [
+      622,
+      1504,
+      9329
+    ]
+  ],
+  "toxicity_confusion_matrix": [
+    [
+      30258,
+      1395,
+      389,
+      764
+    ],
+    [
+      661,
+      1766,
+      177,
+      141
+    ],
+    [
+      143,
+      156,
+      1048,
+      86
+    ],
+    [
+      61,
+      27,
+      27,
+      131
+    ]
+  ],
+  "n_folds": 5,
+  "per_fold_composite_scores": [
+    0.6589857701601007,
+    0.667024493357239,
+    0.6596579055015133,
+    0.6695914942803312,
+    0.6685873215713021
+  ]
+}
